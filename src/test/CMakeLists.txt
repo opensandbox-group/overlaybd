@@ -55,6 +55,18 @@ add_test(
     COMMAND ${EXECUTABLE_OUTPUT_PATH}/trace_test --gtest_filter=BinaryTraceTest.*
 )
 
+add_executable(commit_digest_test commit_digest_test.cpp)
+target_include_directories(commit_digest_test PUBLIC
+    ${PHOTON_INCLUDE_DIR}
+    ${RAPIDJSON_INCLUDE_DIRS}
+)
+target_link_libraries(commit_digest_test gtest pthread photon_static overlaybd_lib overlaybd_image_lib)
+add_dependencies(commit_digest_test overlaybd-create overlaybd-commit)
+add_test(
+    NAME commit_digest_test
+    COMMAND ${EXECUTABLE_OUTPUT_PATH}/commit_digest_test
+)
+
 if (NOT ORIGIN_EXT2FS)
     set_source_files_properties(
         ${E2FS_RESIZE_DIR}/resize2fs.o

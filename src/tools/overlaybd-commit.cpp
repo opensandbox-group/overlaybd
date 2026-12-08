@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <string>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,7 @@
 #include <unistd.h>
 #include "CLI11.hpp"
 #include "comm_func.h"
+#include "sha256file.h"
 #include "../overlaybd/registryfs/registryfs.h"
 
 
@@ -50,7 +52,7 @@ bool build_fastoci = false;
 bool tar = false, rm_old = false, seal = false, commit_sealed = false;
 bool verbose = false;
 int compress_threads = 1;
-std::string upload_url, cred_file_path, tls_key_path, tls_cert_path;
+std::string upload_url, cred_file_path, tls_key_path, tls_cert_path, digest_file_path;
 ssize_t upload_bs = 262144;
 
 
@@ -61,6 +63,29 @@ IFile *open_file(IFileSystem *fs, const char *fn, int flags, mode_t mode = 0) {
         exit(-1);
     }
     return file;
+}
+
+static std::string canonical_path(std::string path) {
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    char resolved[PATH_MAX];
+    if (::realpath(path.c_str(), resolved)) return resolved;
+    auto slash = path.find_last_of('/');
+    std::string dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : path.substr(0, slash));
+    std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+    if (!::realpath(dir.c_str(), resolved)) return path;
+    std::string prefix(resolved);
+    return (prefix.back() == '/' ? prefix : prefix + "/") + base;
+}
+
+static bool same_target_path(const std::string &a, const std::string &b) {
+    if (a.empty() || b.empty()) return false;
+    struct stat sa, sb;
+    if ((::lstat(a.c_str(), &sa) == 0 && ::lstat(b.c_str(), &sb) == 0 &&
+         sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) ||
+        (::stat(a.c_str(), &sa) == 0 && ::stat(b.c_str(), &sb) == 0 &&
+         sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino))
+        return true;
+    return canonical_path(a) == canonical_path(b);
 }
 
 int main(int argc, char **argv) {
@@ -90,14 +115,27 @@ int main(int argc, char **argv) {
     app.add_option("--cred_file_path", cred_file_path, "cred file path for registryfs")->type_name("FILEPATH")->check(CLI::ExistingFile);
     app.add_option("--tls_key_path", tls_key_path, "TLSKeyPairPath for private Registry")->type_name("FILEPATH")->check(CLI::ExistingFile);
     app.add_option("--tls_cert_path", tls_cert_path, "TLSCertPath for private Registry")->type_name("FILEPATH")->check(CLI::ExistingFile);
+    app.add_option("--digest-file", digest_file_path, "write output sha256 digest to file")->type_name("FILEPATH");
 
 
 
     CLI11_PARSE(app, argc, argv);
     build_turboOCI = build_turboOCI || build_fastoci;
     set_log_output_level(verbose ? 0 : 1);
+    if (compress_threads < 1) {
+        fprintf(stderr, "invalid '--compress_threads' parameters.\n");
+        exit(-1);
+    }
     if (tar && (upload_url.empty() == false)){
         fprintf(stderr, "unsupport option with '-t' and '--upload' at the same time.");
+        exit(-1);
+    }
+    if (tar && !digest_file_path.empty()) {
+        fprintf(stderr, "unsupport option with '-t' and '--digest-file' at the same time.\n");
+        exit(-1);
+    }
+    if (seal && !digest_file_path.empty()) {
+        fprintf(stderr, "unsupport option with '--seal' and '--digest-file' at the same time.\n");
         exit(-1);
     }
     photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_DEFAULT);
@@ -129,6 +167,17 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (!digest_file_path.empty()) {
+        if (same_target_path(digest_file_path, commit_file_path) ||
+            same_target_path(digest_file_path, data_file_path) ||
+            (!commit_sealed && same_target_path(digest_file_path, index_file_path))) {
+            fprintf(stderr, "digest file path '%s' must not collide with input or output files\n",
+                    digest_file_path.c_str());
+            delete fin;
+            return -1;
+        }
+    }
+
     if (rm_old) {
         lfs->unlink(commit_file_path.c_str());
     }
@@ -137,6 +186,7 @@ int main(int argc, char **argv) {
 
     IFile *zfile_builder = nullptr;
     IFile *upload_builder = nullptr;
+    SHA256WriteFile *digest_writer = nullptr;
     ZFile::CompressOptions opt;
     ZFile::CompressArgs *zfile_args = nullptr;
     opt.verify = 1;
@@ -170,14 +220,22 @@ int main(int argc, char **argv) {
 
         zfile_args = new ZFile::CompressArgs(opt);
         zfile_args->workers = compress_threads;
-        zfile_args->overwrite_header = true;
+        // Streaming SHA-256 requires sequential writes; disable offset-0 header back-patch.
+        zfile_args->overwrite_header = digest_file_path.empty();
 
         if (!upload_url.empty()) {
             LOG_INFO("enable upload. URL: `, upload_bs: `, tls_key_path: `, tls_cert_path: `", upload_url, upload_bs, tls_key_path, tls_cert_path);
             upload_builder = create_uploader(zfile_args, out, upload_url, cred_file_path, 2, upload_bs, tls_key_path, tls_cert_path);
             out = upload_builder;
+        } else if (!digest_file_path.empty()) {
+            digest_writer = new_sha256_write_file(out, false);
+            out = digest_writer;
         }
         zfile_builder = ZFile::new_zfile_builder(out, zfile_args, false);
+        if (zfile_builder == nullptr) {
+            fprintf(stderr, "failed to create zfile builder\n");
+            exit(-1);
+        }
         out = zfile_builder;
     } else {
         if (algorithm != "" || block_size != 0) {
@@ -186,6 +244,10 @@ int main(int argc, char **argv) {
         fout = open_file(lfs, commit_file_path.c_str(),  O_RDWR | O_EXCL | O_CREAT,
                     S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
         out = fout;
+        if (!digest_file_path.empty()) {
+            digest_writer = new_sha256_write_file(out, false);
+            out = digest_writer;
+        }
     }
 
     CommitArgs args(out);
@@ -206,20 +268,46 @@ int main(int argc, char **argv) {
     if (ret < 0) {
         fprintf(stderr, "failed to perform commit(), %d: %s\n", errno, strerror(errno));
     }
-    out->close();
+    if (out->close() < 0) {
+        fprintf(stderr, "failed to close commit output, %d: %s\n", errno, strerror(errno));
+        ret = -1;
+    }
     delete zfile_builder;
     if (zfile_args) {
         delete zfile_args;
     }
     string digest = "";
-    if (upload_builder != nullptr && registry_uploader_fini(upload_builder, digest) != 0){
-        fprintf(stderr, "failed to commit or upload\n");
-        exit(-1);
-    };
-    fprintf(stderr, "%s\n", digest.c_str());
+    if (upload_builder != nullptr) {
+        if (registry_uploader_fini(upload_builder, digest) != 0) {
+            fprintf(stderr, "failed to commit or upload\n");
+            ret = -1;
+        }
+    } else if (digest_writer != nullptr && ret == 0) {
+        digest = digest_writer->sha256_checksum();
+        if (digest.empty()) {
+            fprintf(stderr, "failed to compute output sha256 digest\n");
+            ret = -1;
+        }
+    }
+    delete digest_writer;
     delete upload_builder;
+    if (!tar && out != fout && fout->close() < 0) {
+        fprintf(stderr, "failed to close output file, %d: %s\n", errno, strerror(errno));
+        ret = -1;
+    }
     delete fout;
     delete fin;
+    if (ret != 0) {
+        return -1;
+    }
+    if (!digest_file_path.empty()) {
+        if (write_digest_file(digest_file_path, digest) != 0) {
+            fprintf(stderr, "failed to write digest file '%s', %d: %s\n",
+                    digest_file_path.c_str(), errno, strerror(errno));
+            return -1;
+        }
+    }
+    fprintf(stderr, "%s\n", digest.c_str());
     printf("overlaybd-commit has committed files SUCCESSFULLY\n");
-    return ret;
+    return 0;
 }

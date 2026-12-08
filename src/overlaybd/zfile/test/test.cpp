@@ -753,6 +753,83 @@ TEST_F(ZFileTest, index_compression_codec_boundaries) {
     }
 }
 
+TEST_F(ZFileTest, write_buffering_and_error_propagation) {
+    class HookWriteFile : public ForwardFile {
+    public:
+        size_t writes = 0, pwrites = 0, max_write = 0, written = 0, cap = 0, fail_at = SIZE_MAX;
+        HookWriteFile(IFile *f, size_t c = 0, size_t lim = SIZE_MAX)
+            : ForwardFile(f), cap(c), fail_at(lim) {}
+        ssize_t write(const void *buf, size_t count) override {
+            writes++;
+            max_write = std::max(max_write, count);
+            if (written + count > fail_at) { errno = ENOSPC; return -1; }
+            ssize_t rc = m_file->write(buf, (cap > 0 && count > cap) ? cap : count);
+            if (rc > 0) written += (size_t)rc;
+            return rc;
+        }
+        ssize_t pwrite(const void *buf, size_t count, off_t off) override {
+            pwrites++;
+            return m_file->pwrite(buf, count, off);
+        }
+    };
+
+    std::vector<unsigned char> data(3 * 1024 * 1024 + 137);
+    std::mt19937 rng(20261208);
+    for (size_t i = 0; i < 2 * 1024 * 1024; i++) data[i] = rng() & 0xff;
+    auto src = unique_ptr<IFile>(lfs->open("wbuf-src.data", O_CREAT | O_TRUNC | O_RDWR, 0600));
+    ASSERT_NE(src, nullptr);
+    DEFER(lfs->unlink("wbuf-src.data"););
+    ASSERT_EQ(src->write(data.data(), data.size()), (ssize_t)data.size());
+
+    struct Case { int workers; bool via_compress; bool overwrite_hdr; size_t cap; };
+    for (const Case &tc : std::vector<Case>{
+             {1, false, false, 0}, {1, false, true, 0}, {4, false, false, 0},
+             {4, false, true, 0}, {1, false, false, 65536}, {1, true, false, 0}}) {
+        auto dst = unique_ptr<IFile>(lfs->open("wbuf-dst.zfile", O_CREAT | O_TRUNC | O_RDWR, 0600));
+        ASSERT_NE(dst, nullptr);
+        DEFER(lfs->unlink("wbuf-dst.zfile"););
+        HookWriteFile hook(dst.get(), tc.cap);
+        CompressArgs args(CompressOptions(CompressOptions::LZ4, 4096, 1));
+        args.workers = tc.workers;
+        args.overwrite_header = tc.overwrite_hdr;
+        if (tc.via_compress) {
+            ASSERT_EQ(src->lseek(0, SEEK_SET), 0);
+            ASSERT_EQ(zfile_compress(src.get(), &hook, &args), 0);
+        } else {
+            auto b = unique_ptr<IFile>(new_zfile_builder(&hook, &args, false));
+            ASSERT_NE(b, nullptr);
+            ASSERT_EQ(b->write(data.data(), data.size()), (ssize_t)data.size());
+            ASSERT_EQ(b->close(), 0);
+        }
+        if (tc.cap == 0) {
+            EXPECT_LE(hook.writes, size_t(8));
+            EXPECT_GT(hook.max_write, size_t(512 * 1024));
+        }
+        EXPECT_EQ(hook.pwrites, tc.overwrite_hdr ? size_t(1) : size_t(0));
+        ASSERT_EQ(zfile_validation_check(dst.get()), 0);
+        auto dec = unique_ptr<IFile>(zfile_open_ro(dst.get(), true, false));
+        std::vector<unsigned char> actual(data.size());
+        ASSERT_EQ(dec->pread(actual.data(), actual.size(), 0), (ssize_t)actual.size());
+        EXPECT_EQ(actual, data);
+    }
+
+    // Both <1 MiB close-flush failure and >1 MiB mid-stream failure return cleanly without deadlock.
+    for (size_t len : {size_t(64 * 1024), data.size()}) {
+        for (int workers : {1, 4}) {
+            auto dst = unique_ptr<IFile>(lfs->open("wbuf-fail.zfile", O_CREAT | O_TRUNC | O_RDWR, 0600));
+            DEFER(lfs->unlink("wbuf-fail.zfile"););
+            HookWriteFile hook(dst.get(), 0, len < 1024 * 1024 ? 0 : 1024 * 1024);
+            CompressArgs args(CompressOptions(CompressOptions::LZ4, 4096, 1));
+            args.workers = workers;
+            auto b = unique_ptr<IFile>(new_zfile_builder(&hook, &args, false));
+            ssize_t wr = b->write(data.data(), len);
+            int cr = b->close();
+            EXPECT_TRUE(wr < 0 || cr < 0);
+            if (len < 1024 * 1024) EXPECT_EQ(cr, -1);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     auto seed = 154702356;
     cerr << "seed = " << seed << endl;

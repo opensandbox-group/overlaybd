@@ -660,6 +660,8 @@ public:
     }
 };
 
+static void prepare_header_trailer(bool is_header, bool is_sealed, bool is_data_file,
+                                   CompressionFile::HeaderTrailer *pht, bool header_overwrite);
 static int write_header_trailer(IFile *file, bool is_header, bool is_sealed, bool is_data_file,
                                 CompressionFile::HeaderTrailer *pht, off_t offset = -1);
 
@@ -775,14 +777,52 @@ public:
         return 0;
     }
 
+    static constexpr size_t WRITE_BUFFER_SIZE = 1024 * 1024;
+
     ZFileBuilderBase(IFile *file, const CompressArgs *args, bool ownership)
         : m_dest(file), m_args(args), m_opt(args->opt), m_ownership(ownership) {}
 
+    int write_all_dest(const void *buf, size_t count) {
+        if (m_failed.load(std::memory_order_acquire)) { errno = EIO; return -1; }
+        const unsigned char *p = (const unsigned char *)buf;
+        for (size_t off = 0; off < count;) {
+            ssize_t rc = m_dest->write(p + off, count - off);
+            if (rc <= 0) {
+                m_failed.store(true, std::memory_order_release);
+                if (rc == 0) errno = EIO;
+                LOG_ERRNO_RETURN(0, -1, "failed to write zfile output");
+            }
+            off += (size_t)rc;
+        }
+        return 0;
+    }
+
+    int flush_write_buf() {
+        if (m_wbuf_pos == 0) return 0;
+        size_t n = m_wbuf_pos;
+        m_wbuf_pos = 0;
+        return write_all_dest(m_wbuf.data(), n);
+    }
+
+    int buffered_write(const void *buf, size_t count) {
+        if (count == 0) return 0;
+        if (count >= m_wbuf.size()) {
+            return flush_write_buf() == 0 ? write_all_dest(buf, count) : -1;
+        }
+        if (m_wbuf_pos + count > m_wbuf.size() && flush_write_buf() != 0) return -1;
+        memcpy(m_wbuf.data() + m_wbuf_pos, buf, count);
+        m_wbuf_pos += count;
+        return 0;
+    }
+
     virtual int init() {
+        m_wbuf.resize(WRITE_BUFFER_SIZE);
+        m_wbuf_pos = 0;
         auto pht = new (m_ht) CompressionFile::HeaderTrailer;
         pht->set_compress_option(m_opt);
         LOG_INFO("write header.");
-        if (write_header_trailer(m_dest, true, false, true, pht) < 0)
+        prepare_header_trailer(true, false, true, pht, false);
+        if (buffered_write(pht, CompressionFile::HeaderTrailer::SPACE) != 0)
             LOG_ERRNO_RETURN(0, -1, "failed to write header");
         moffset = CompressionFile::HeaderTrailer::SPACE + (uint64_t)m_opt.dict_size;
         return 0;
@@ -812,7 +852,7 @@ public:
         }
         LOG_INFO("write index (offset: `, count: `, bytes: `, compressed: `)",
                  moffset, m_block_len.size(), stored_bytes, ht->is_index_compressed());
-        if (stored_bytes && m_dest->write(data, stored_bytes) != (ssize_t)stored_bytes)
+        if (stored_bytes && buffered_write(data, stored_bytes) != 0)
             LOG_ERRNO_RETURN(0, -1, "failed to write index");
         // Checksum covers the stored representation, before any decompression.
         ht->index_crc = stored_bytes ? crc32::crc32c(data, stored_bytes) : 0;
@@ -821,16 +861,22 @@ public:
     }
 
     virtual int fini() {
+        if (m_failed.load(std::memory_order_acquire))
+            LOG_ERROR_RETURN(EIO, -1, "zfile builder already failed");
         if (write_index() != 0)
             return -1;
         auto pht = (CompressionFile::HeaderTrailer *)m_ht;
         pht->original_file_size = raw_data_size;
         LOG_INFO("write trailer.");
-        if (write_header_trailer(m_dest, false, true, true, pht) < 0)
+        prepare_header_trailer(false, true, true, pht, false);
+        if (buffered_write(pht, CompressionFile::HeaderTrailer::SPACE) != 0)
             LOG_ERRNO_RETURN(0, -1, "failed to write trailer");
+        if (flush_write_buf() != 0)
+            LOG_ERRNO_RETURN(0, -1, "failed to flush zfile output");
         if (m_args->overwrite_header) {
             LOG_INFO("overwrite file header.");
-            if (write_header_trailer(m_dest, true, false, true, pht, 0) < 0)
+            if (write_header_trailer(m_dest, true, false, true, pht, 0) !=
+                (int)CompressionFile::HeaderTrailer::SPACE)
                 LOG_ERRNO_RETURN(0, -1, "failed to overwrite header");
         }
         return 0;
@@ -843,6 +889,9 @@ public:
     off_t moffset = 0;
     size_t raw_data_size = 0;
     std::vector<uint32_t> m_block_len;
+    std::vector<unsigned char> m_wbuf;
+    size_t m_wbuf_pos = 0;
+    std::atomic<bool> m_failed{false};
     alignas(CompressionFile::HeaderTrailer) char m_ht[CompressionFile::HeaderTrailer::SPACE]{};
 
     UNIMPLEMENTED_POINTER(IFileSystem *filesystem() override);
@@ -855,6 +904,12 @@ public:
         : ZFileBuilderBase(file, args, ownership) {
         LOG_INFO("create stream compressing object. [ block size: `, type: `, enable_checksum: `]",
                  m_opt.block_size, m_opt.algo, m_opt.verify);
+    }
+
+    ~ZFileBuilder() {
+        delete m_compressor;
+        delete[] compressed_data;
+        delete[] reserved_buf;
     }
 
     int init() {
@@ -874,9 +929,10 @@ public:
         auto compressed_len =
             compress_data(m_compressor, buf, count, compressed_data, m_buf_size, m_opt.verify);
         if (compressed_len <= 0) {
+            m_failed.store(true, std::memory_order_release);
             LOG_ERRNO_RETURN(EIO, -1, "compress buffer failed.");
         }
-        if (m_dest->write(compressed_data, compressed_len) != compressed_len) {
+        if (buffered_write(compressed_data, (size_t)compressed_len) != 0) {
             LOG_ERRNO_RETURN(0, -1, "write compressed data failed.");
         }
         m_block_len.push_back(compressed_len);
@@ -884,28 +940,38 @@ public:
         return 0;
     }
 
-    int fini() {
+    int fini() override {
+        if (m_failed.load(std::memory_order_acquire))
+            return -1;
         if (reserved_size) {
             LOG_INFO("compress reserved data.");
             if (write_buffer(reserved_buf, reserved_size) != 0)
                 return -1;
+            reserved_size = 0;
         }
         return ZFileBuilderBase::fini();
     }
 
     virtual int close() override {
-        if (fini() < 0)
-            return -1;
+        int rc = fini();
         delete m_compressor;
+        m_compressor = nullptr;
         delete[] compressed_data;
+        compressed_data = nullptr;
+        delete[] reserved_buf;
+        reserved_buf = nullptr;
+        if (rc < 0)
+            return -1;
         if (m_ownership) {
-            m_dest->close();
+            return m_dest->close();
         }
         return 0;
     }
 
     virtual ssize_t write(const void *buf, size_t count) override {
         LOG_DEBUG("generate zfile data(raw_data size: `)", count);
+        if (m_failed.load(std::memory_order_acquire))
+            LOG_ERROR_RETURN(EIO, -1, "zfile builder already failed");
         if (check_input_size(count) != 0)
             return -1;
         raw_data_size += count;
@@ -978,8 +1044,8 @@ public:
         }
 
         ~WorkerCtx() {
-            delete ibuf;
-            delete obuf;
+            delete[] ibuf;
+            delete[] obuf;
         }
         void start_compress(int isize) {
             writable = false;
@@ -987,6 +1053,20 @@ public:
             compress_sem.signal(1);
         }
     };
+
+    ~ZFileBuilderMP() {
+        stop_workers();
+        for (auto *w : workers) delete w;
+    }
+
+    void stop_workers() {
+        if (m_workers_stopped) return;
+        m_workers_stopped = true;
+        m_stop_flag.store(true, std::memory_order_release);
+        for (auto *w : workers) w->compress_sem.signal(1);
+        for (auto &th : ths) if (th.joinable()) th.join();
+        ths.clear();
+    }
 
     int init() {
         if (ZFileBuilderBase::init() != 0)
@@ -1006,20 +1086,25 @@ public:
                 auto compressor = create_compressor(m_args);
                 if (compressor == nullptr) {
                     ctx->result = -1;
-                    LOG_ERRNO_RETURN(0, -1, "failed to create compressor");
+                    m_failed.store(true, std::memory_order_release);
+                    LOG_ERROR("failed to create compressor");
                 }
                 DEFER(delete compressor);
 
                 while (true) {
                     ctx->compress_sem.wait(1);
-                    if (m_stop_flag && ctx->size == 0) {
+                    if (m_stop_flag.load(std::memory_order_acquire) && ctx->size == 0) {
                         break;
                     }
-                    auto compressed_size =
-                        compress_data(compressor, ctx->ibuf, ctx->size, ctx->obuf, ctx->buf_size, m_opt.verify);
-                    if (compressed_size < 0) {
-                        ctx->result = -1;
-                        LOG_ERRNO_RETURN(EIO, -1, "failed to compress");
+                    ssize_t compressed_size = -1;
+                    if (!m_failed.load(std::memory_order_acquire)) {
+                        compressed_size =
+                            compress_data(compressor, ctx->ibuf, ctx->size, ctx->obuf, ctx->buf_size, m_opt.verify);
+                        if (compressed_size < 0) {
+                            ctx->result = -1;
+                            m_failed.store(true, std::memory_order_release);
+                            LOG_ERROR("failed to compress");
+                        }
                     }
 
                     ctx->size = 0;
@@ -1027,11 +1112,14 @@ public:
                     ctx->writable_sem.signal(1);
 
                     ctx->write_sem.wait(1);
-                    moffset += compressed_size;
-                    m_block_len.push_back(compressed_size);
-                    if (m_dest->write(ctx->obuf, compressed_size) != compressed_size) {
-                        ctx->result = -1;
-                        LOG_ERRNO_RETURN(0, -1, "failed to write compressed data");
+                    if (!m_failed.load(std::memory_order_acquire)) {
+                        moffset += compressed_size;
+                        m_block_len.push_back(compressed_size);
+                        if (buffered_write(ctx->obuf, (size_t)compressed_size) != 0) {
+                            ctx->result = -1;
+                            m_failed.store(true, std::memory_order_release);
+                            LOG_ERROR("failed to write compressed data");
+                        }
                     }
                     next_ctx->write_sem.signal(1);
                 }
@@ -1044,20 +1132,18 @@ public:
     }
 
     int fini() {
-        if (reserved_size) {
+        if (reserved_size && !m_failed.load(std::memory_order_acquire)) {
             workers[cur_id]->start_compress(reserved_size);
+            reserved_size = 0;
         }
 
-        // wait for workers
-        m_stop_flag = true;
-        for (int i = 0; i < m_workers; i++)
-            workers[i]->compress_sem.signal(1);
-        for (auto &th : ths) {
-            th.join();
+        stop_workers();
+        if (m_failed.load(std::memory_order_acquire)) {
+            LOG_ERROR_RETURN(EIO, -1, "failed to compress data");
         }
         for (int i = 0; i < m_workers; i++) {
             if (workers[i]->result < 0) {
-                LOG_ERROR_RETURN(0, -1, "failed to compress data");
+                LOG_ERROR_RETURN(EIO, -1, "failed to compress data");
             }
         }
 
@@ -1070,7 +1156,7 @@ public:
             return -1;
         }
         if (m_ownership) {
-            m_dest->close();
+            return m_dest->close();
         }
         return 0;
     }
@@ -1084,6 +1170,9 @@ public:
     }
 
     virtual ssize_t write(const void *buf, size_t count) override {
+        if (m_failed.load(std::memory_order_acquire)) {
+            LOG_ERROR_RETURN(EIO, -1, "zfile builder already failed");
+        }
         if (check_input_size(count) != 0)
             return -1;
         raw_data_size += count;
@@ -1108,6 +1197,9 @@ public:
         }
 
         for (off_t i = 0; i < (ssize_t)count; i += m_opt.block_size) {
+            if (m_failed.load(std::memory_order_acquire)) {
+                LOG_ERROR_RETURN(EIO, -1, "zfile builder failed during write");
+            }
             if (i + m_opt.block_size > (ssize_t)count) {
                 copy(ctx, buf+i, count-i, 0);
                 reserved_size = count - i;
@@ -1123,7 +1215,8 @@ public:
     }
 
     std::vector<WorkerCtx*> workers;
-    bool m_stop_flag = false;
+    std::atomic<bool> m_stop_flag{false};
+    bool m_workers_stopped = false;
     int m_workers;
     size_t m_buf_size = 0;
     std::vector<std::thread> ths;
@@ -1305,9 +1398,8 @@ again:
     return zfile;
 }
 
-static int write_header_trailer(IFile *file, bool is_header, bool is_sealed, bool is_data_file,
-                                CompressionFile::HeaderTrailer *pht, off_t offset) {
-
+static void prepare_header_trailer(bool is_header, bool is_sealed, bool is_data_file,
+                                   CompressionFile::HeaderTrailer *pht, bool header_overwrite) {
     if (is_header)
         pht->set_header();
     else
@@ -1320,13 +1412,18 @@ static int write_header_trailer(IFile *file, bool is_header, bool is_sealed, boo
         pht->set_data_file();
     else
         pht->set_index_file();
-    if (offset != -1)
+    if (header_overwrite)
         pht->set_header_overwrite();
 
     pht->set_digest_enable(); // by default
     pht->digest = 0;
     pht->digest = crc32::crc32c(pht, CompressionFile::HeaderTrailer::SPACE);
     LOG_INFO("save header/trailer with digest: `", HEX(pht->digest).width(8));
+}
+
+static int write_header_trailer(IFile *file, bool is_header, bool is_sealed, bool is_data_file,
+                                CompressionFile::HeaderTrailer *pht, off_t offset) {
+    prepare_header_trailer(is_header, is_sealed, is_data_file, pht, offset != -1);
     if (offset == -1) {
         return (int)file->write(pht, CompressionFile::HeaderTrailer::SPACE);
     }
@@ -1396,8 +1493,7 @@ int zfile_compress(IFile *file, IFile *as, const CompressArgs *args) {
         if (readn != 0)
             return -1;
         for (off_t j = 0; j < n; j++) {
-            readn = as->write(&compressed_data[j * buf_size], compressed_len[j]);
-            if (readn < (ssize_t)compressed_len[j]) {
+            if (builder.buffered_write(&compressed_data[j * buf_size], compressed_len[j]) != 0) {
                 LOG_ERRNO_RETURN(0, -1, "failed to write compressed data.");
             }
             if (crc32_verify) {
@@ -1405,8 +1501,7 @@ int zfile_compress(IFile *file, IFile *as, const CompressArgs *args) {
                 LOG_DEBUG("append ` bytes crc32_code: {offset: `, count: `, crc32: `}",
                           sizeof(uint32_t), builder.moffset, compressed_len[j], HEX(crc32_code).width(8));
                 compressed_len[j] += sizeof(uint32_t);
-                readn = as->write(&crc32_code, sizeof(uint32_t));
-                if (readn < (ssize_t)sizeof(uint32_t)) {
+                if (builder.buffered_write(&crc32_code, sizeof(uint32_t)) != 0) {
                     LOG_ERRNO_RETURN(0, -1, "failed to write crc32code, offset: `, crc32: `",
                                      builder.moffset, HEX(crc32_code).width(8));
                 }

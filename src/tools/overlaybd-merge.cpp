@@ -148,7 +148,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "failed to compact\n");
         exit(-1);
     }
-    rst->close();
+    if (rst->close() < 0) {
+        fprintf(stderr, "failed to close merged output, %d: %s\n", errno, strerror(errno));
+        exit(-1);
+    }
     string digest = "";
     if (upload_builder != nullptr && registry_uploader_fini(upload_builder, digest) != 0){
         fprintf(stderr, "failed to upload\n");
