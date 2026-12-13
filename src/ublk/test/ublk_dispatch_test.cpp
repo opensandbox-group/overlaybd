@@ -852,3 +852,152 @@ TEST(state_store, save_load_remove_and_corrupt_tolerance) {
     rmdir(dir.c_str());
 }
 
+// ---------------------------------------------------------------------------
+// io_flusher: PR_SET_IO_FLUSHER startup hygiene
+// ---------------------------------------------------------------------------
+
+#include "../io_flusher.h"
+
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <thread>
+
+#ifndef PR_GET_IO_FLUSHER
+#define PR_GET_IO_FLUSHER 58
+#endif
+
+namespace {
+
+struct IoFlusherProbeResult {
+    int before_flag = -1;
+    int before_errno = 0;
+    int ret = 0;
+    int main_flag = -1;
+    int worker_flag = -1;
+    int dropped = 0;
+};
+
+bool run_io_flusher_probe_in_child(bool drop_to_nobody, IoFlusherProbeResult &out,
+                                   std::string &err_msg) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0)
+        return false;
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        IoFlusherProbeResult res;
+        if (drop_to_nobody) {
+            if (setuid(65534) != 0) {
+                res.dropped = -errno;
+                ssize_t ignored = write(pipefd[1], &res, sizeof(res));
+                (void)ignored;
+                close(pipefd[1]);
+                _exit(0);
+            }
+            res.dropped = 1;
+        }
+        errno = 0;
+        res.before_flag = prctl(PR_GET_IO_FLUSHER, 0UL, 0UL, 0UL, 0UL);
+        res.before_errno = (res.before_flag < 0) ? errno : 0;
+
+        char *buf = nullptr;
+        size_t len = 0;
+        FILE *mem = open_memstream(&buf, &len);
+        res.ret = ublk_enable_io_flusher("overlaybd-ublkd", mem);
+        if (mem != nullptr) {
+            fflush(mem);
+            fclose(mem);
+        }
+        res.main_flag = prctl(PR_GET_IO_FLUSHER, 0UL, 0UL, 0UL, 0UL);
+        int wf = -1;
+        std::thread worker([&]() { wf = prctl(PR_GET_IO_FLUSHER, 0UL, 0UL, 0UL, 0UL); });
+        worker.join();
+        res.worker_flag = wf;
+
+        ssize_t ignored = write(pipefd[1], &res, sizeof(res));
+        if (buf != nullptr && len > 0)
+            ignored = write(pipefd[1], buf, len);
+        (void)ignored;
+        free(buf);
+        close(pipefd[1]);
+        _exit(0);
+    }
+
+    close(pipefd[1]);
+    ssize_t got = 0;
+    char *raw = reinterpret_cast<char *>(&out);
+    while (got < static_cast<ssize_t>(sizeof(out))) {
+        ssize_t n = read(pipefd[0], raw + got, sizeof(out) - got);
+        if (n <= 0)
+            break;
+        got += n;
+    }
+    err_msg.clear();
+    char chunk[256];
+    for (;;) {
+        ssize_t n = read(pipefd[0], chunk, sizeof(chunk));
+        if (n <= 0)
+            break;
+        err_msg.append(chunk, static_cast<size_t>(n));
+    }
+    close(pipefd[0]);
+
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0)
+        return false;
+    return got == static_cast<ssize_t>(sizeof(out)) && WIFEXITED(status) &&
+           WEXITSTATUS(status) == 0;
+}
+
+} // namespace
+
+TEST(io_flusher, sets_flag_and_propagates_to_worker_or_warns_without_cap) {
+    IoFlusherProbeResult res;
+    std::string err_msg;
+    ASSERT_TRUE(run_io_flusher_probe_in_child(false, res, err_msg));
+
+    if (res.before_flag >= 0) {
+        EXPECT_EQ(res.ret, 0);
+        EXPECT_EQ(res.main_flag, 1);
+        EXPECT_EQ(res.worker_flag, 1);
+        EXPECT_TRUE(err_msg.empty()) << err_msg;
+    } else {
+        EXPECT_TRUE(res.before_errno == EPERM || res.before_errno == EINVAL)
+            << "unexpected PR_GET_IO_FLUSHER errno: " << res.before_errno;
+        EXPECT_EQ(res.ret, -res.before_errno);
+        EXPECT_NE(err_msg.find("overlaybd-ublkd: prctl(PR_SET_IO_FLUSHER) failed:"),
+                  std::string::npos)
+            << err_msg;
+        EXPECT_NE(err_msg.find("continuing"), std::string::npos) << err_msg;
+    }
+}
+
+TEST(io_flusher, warns_and_continues_when_unprivileged) {
+    IoFlusherProbeResult res;
+    std::string err_msg;
+    bool drop = (geteuid() == 0);
+    ASSERT_TRUE(run_io_flusher_probe_in_child(drop, res, err_msg));
+    if (drop && res.dropped <= 0) {
+        GTEST_SKIP() << "cannot drop uid to nobody in this user namespace";
+    }
+    if (!drop && res.before_flag >= 0) {
+        GTEST_SKIP() << "non-root test process unexpectedly holds CAP_SYS_RESOURCE";
+    }
+
+    EXPECT_LT(res.before_flag, 0);
+    EXPECT_TRUE(res.before_errno == EPERM || res.before_errno == EINVAL)
+        << "unexpected PR_GET_IO_FLUSHER errno: " << res.before_errno;
+    EXPECT_EQ(res.ret, -res.before_errno);
+    EXPECT_NE(err_msg.find("overlaybd-ublkd: prctl(PR_SET_IO_FLUSHER) failed:"),
+              std::string::npos)
+        << err_msg;
+    EXPECT_NE(err_msg.find("continuing"), std::string::npos) << err_msg;
+}
+

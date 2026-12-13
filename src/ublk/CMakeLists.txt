@@ -3,6 +3,7 @@
 
 add_library(ublk_frontend_lib
     io_dispatch.cpp
+    io_flusher.cpp
     ublk_device.cpp
     cli.cpp
     config_patch.cpp

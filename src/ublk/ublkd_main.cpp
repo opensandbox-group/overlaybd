@@ -26,6 +26,7 @@
 #include "state_store.h"
 #include "pool_placeholder.h"
 #include "blkdev_hygiene.h"
+#include "io_flusher.h"
 
 #include "../image_service.h"
 #include "../api_server.h"
@@ -1802,6 +1803,10 @@ int main(int argc, char **argv) {
 
     if (ublk_check_control_dev() != 0)
         return 1;
+    // Mark the daemon as a kernel IO flusher before any io_uring ring (including
+    // the recovery probe below), photon::init(), or worker thread is created so
+    // Photon workers and kernel iou-wrk threads inherit it.
+    ublk_enable_io_flusher("overlaybd-ublkd");
     if (recovery_mode != RecoveryMode::off && !ublk_kernel_supports_user_recovery()) {
         fprintf(stderr,
                 "overlaybd-ublkd: --recovery=%s requested, but host kernel does not "

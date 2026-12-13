@@ -116,6 +116,12 @@ systemd unit template is installed at /opt/overlaybd/overlaybd-ublkd.service.
 * Always unmount filesystems on `/dev/ublkbN` before `del` (or before stopping
   the daemon): the daemon serves the device's IO, so tearing it down with a
   mounted filesystem aborts in-flight journal writes.
+* Both `overlaybd-ublk add` and `overlaybd-ublkd` attempt to enable
+  `PR_SET_IO_FLUSHER` at startup to help prevent writeback deadlocks under
+  dirty-page pressure. This requires `CAP_SYS_RESOURCE`, which Docker does
+  not grant by default. If the capability is unavailable or the kernel does
+  not support the operation, startup continues with a warning and without
+  this protection.
 * Caches are always isolated per device: each daemon uses
   `/opt/overlaybd/ublk_cache/<image-key>/<instance>/` (override the base
   directory with `add --cache-dir ...`), guarded by an exclusive lock -- the

@@ -10,6 +10,7 @@ link_directories($ENV{GTEST}/lib)
 add_executable(ublk_dispatch_test
     ublk_dispatch_test.cpp
     ../io_dispatch.cpp
+    ../io_flusher.cpp
     ../cli.cpp
     ../config_patch.cpp
     ../state_store.cpp

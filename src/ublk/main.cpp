@@ -14,6 +14,7 @@
    limitations under the License.
 */
 #include "cli.h"
+#include "io_flusher.h"
 #include "ublk_device.h"
 
 #include <photon/common/alog.h>
@@ -268,6 +269,9 @@ static int cmd_list() {
 static int cmd_add(const UblkDeviceOpts &opts, bool foreground) {
     if (ublk_check_control_dev() != 0)
         return 1;
+    // Set before the foreground/daemon split so any warning reaches stderr and
+    // the forked daemon child inherits PF_MEMALLOC_NOIO | PF_LOCAL_THROTTLE.
+    ublk_enable_io_flusher("overlaybd-ublk");
 
     if (foreground)
         return run_ublk_device(opts, STDOUT_FILENO);
